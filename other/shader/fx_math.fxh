@@ -10,19 +10,22 @@
 #include "fx_settings.fxh"
 
 // MACROS & UTILITIES
-#define _TexTop(t, p) tex2Dlod(t, float4(p, 0.0f, 0.0f))
+// NOTE: arguments must not contain top-level commas (macro sees them as argument separators).
+#define _TexTop(t, p) tex2Dlod((t), float4((p), 0.0f, 0.0f))
 
 // =========================================================================================
 // LUMINANCE & COLOR SPACES
 // =========================================================================================
 
-// Standard Rec.709 Luminance coefficients (ITU-R BT.709-6)
+// Standard Rec.709 Luminance coefficients (ITU-R BT.709-6).
+// Expects LINEAR Rec.709 input. For sRGB-encoded input, use GetFastLinearLuma() or linearize first.
 float GetLuma(float3 color)
 {
     return dot(color, float3(0.212639f, 0.715169f, 0.072192f));
 }
 
-// Fast Gamma-2.0 Linear Luma approximation for high-tap spatial filters (LCE)
+// Fast Gamma-2.0 Linear Luma approximation for high-tap spatial filters (LCE).
+// Expects sRGB-ENCODED input (approximates linearization by squaring).
 float GetFastLinearLuma(float3 srgb)
 {
     float3 lin = srgb * srgb;
@@ -64,7 +67,11 @@ float3 LinearTosRGB(float3 c)
 #endif
 }
 
-// Display-referred black floor lifting (Anti-Fog / De-Hazing)
+// Display-referred black floor optimization (anti-fog / shadow crush).
+// Subtracts a smooth offset from dark values to remove low-end haze.
+// The offset transitions from an analytical expression (minComp < 0.04) to a
+// constant 0.02 (minComp >= 0.04) for smooth continuity at the seam.
+// normFactor rescales so that pure white (1.0) remains 1.0 after the subtraction.
 float3 ApplySoftTrueBlack(float3 color, float strength)
 {
     float minComp = min(color.r, min(color.g, color.b));
@@ -79,26 +86,29 @@ float3 ApplySoftTrueBlack(float3 color, float strength)
 // =========================================================================================
 
 // Linear to ACEScct Log transform (S-2016-001)
-//   toe:  A * x + B,  A = 10.5402377, B = 0.0729055, valid for x <= 0.0078125
+//   toe:  A * x + B,  A = 10.5402377416545, B = 0.0729055341958355, valid for x <= 0.0078125
 //   log:  (log2(x) + 9.72) / 17.52
 float3 LinearToLog(float3 x)
 {
     x = max(x, 0.0f);
     float3 isToe = step(x, 0.0078125f);
-    float3 toe = 10.5402377f * x + 0.0729055f;
+    float3 toe = 10.5402377416545f * x + 0.0729055341958355f;
     float3 logPrt = (log2(max(x, 1e-10f)) + 9.72f) * (1.0f / 17.52f);
 
     return lerp(logPrt, toe, isToe);
 }
 
-// ACEScct Log back to Linear transform
+// ACEScct Log back to Linear transform.
+// Result is clamped to >= 0: for x below the toe start, the analytical
+// continuation of the toe would produce negative linear values, which are
+// not meaningful in a display-referred pipeline.
 float3 LogToLinear(float3 x)
 {
     float3 isToe = step(x, 0.1552511f);
-    float3 toe = (x - 0.0729055f) * (1.0f / 10.5402377f);
+    float3 toe = (x - 0.0729055341958355f) * (1.0f / 10.5402377416545f);
     float3 expPrt = exp2(x * 17.52f - 9.72f);
 
-    return lerp(expPrt, toe, isToe);
+    return max(lerp(expPrt, toe, isToe), 0.0f);
 }
 
 // =========================================================================================
@@ -110,11 +120,15 @@ static const float PQ_M = (2523.0f / 4096.0f * 128.0f);
 static const float PQ_C1 = (3424.0f / 4096.0f);
 static const float PQ_C2 = (2413.0f / 4096.0f * 32.0f);
 static const float PQ_C3 = (2392.0f / 4096.0f * 32.0f);
-static const float PQ_MAX_VAL = 100.0f; // Reference SDR White in Nits (1.0 = 100 nits)
+
+// Reference SDR white in nits: 1.0 in this library's linear scale == 100 nits.
+// Not the PQ maximum (which is 10000 nits / 100.0 in this scale).
+static const float PQ_SDR_WHITE_NITS = 100.0f;
 
 float NitToPQ(float nits)
 {
-    float normalized = max(nits / 10000.0f, 0.0f);
+    // nits / 10000 gives the normalized [0,1] signal that PQ is defined on.
+    float normalized = saturate(max(nits / 10000.0f, 0.0f));
     float colToPow = pow(normalized, PQ_N);
 
     return pow(abs((PQ_C1 + PQ_C2 * colToPow) / (1.0f + PQ_C3 * colToPow)), PQ_M);
@@ -123,7 +137,8 @@ float NitToPQ(float nits)
 // Fast scalar PQ functions (saves 16 pow instructions vs vector PQ)
 float linearToPQ_Scalar(float linearVal)
 {
-    float col = max(linearVal / PQ_MAX_VAL, 0.0f);
+    // linearVal is in "1.0 = 100 nits" units; / 100 gives nits / 10000.
+    float col = saturate(max(linearVal / PQ_SDR_WHITE_NITS, 0.0f));
     float colToPow = pow(col, PQ_N);
 
     return pow(abs((PQ_C1 + PQ_C2 * colToPow) / (1.0f + PQ_C3 * colToPow)), PQ_M);
@@ -131,16 +146,16 @@ float linearToPQ_Scalar(float linearVal)
 
 float PQtoLinear_Scalar(float pqVal)
 {
-    float colToPow = pow(abs(pqVal), 1.0f / PQ_M);
+    float colToPow = pow(saturate(pqVal), 1.0f / PQ_M);
     float num = max(colToPow - PQ_C1, 0.0f);
     float den = max(PQ_C2 - (PQ_C3 * colToPow), 1e-5f);
 
-    return pow(abs(num / den), 1.0f / PQ_N) * PQ_MAX_VAL;
+    return pow(abs(num / den), 1.0f / PQ_N) * PQ_SDR_WHITE_NITS;
 }
 
 float3 linearToPQ_Vec(float3 linearVal)
 {
-    float3 col = max(linearVal / PQ_MAX_VAL, 0.0f);
+    float3 col = saturate(max(linearVal / PQ_SDR_WHITE_NITS, 0.0f));
     float3 colToPow = pow(col, PQ_N);
 
     return pow(abs((PQ_C1 + PQ_C2 * colToPow) / (1.0f + PQ_C3 * colToPow)), PQ_M);
@@ -148,11 +163,11 @@ float3 linearToPQ_Vec(float3 linearVal)
 
 float3 PQtoLinear_Vec(float3 pqVal)
 {
-    float3 colToPow = pow(abs(pqVal), 1.0f / PQ_M);
+    float3 colToPow = pow(saturate(pqVal), 1.0f / PQ_M);
     float3 num = max(colToPow - PQ_C1, 0.0f);
     float3 den = max(PQ_C2 - (PQ_C3 * colToPow), 1e-5f);
 
-    return pow(abs(num / den), 1.0f / PQ_N) * PQ_MAX_VAL;
+    return pow(abs(num / den), 1.0f / PQ_N) * PQ_SDR_WHITE_NITS;
 }
 
 // STRICT REC.709 -> ICTCP TRANSFORMATION
@@ -176,6 +191,22 @@ float3 RGBToICtCp(float3 col)
     );
 
     return mul(matLMStoICtCp, pqLms);
+}
+
+// Compute only the I (intensity) channel of ICtCp.
+// Useful when only intensity is needed (e.g., GT7 tonemapper).
+// Avoids one full matrix mult and two PQ channels versus RGBToICtCp.
+float RGBToICtCp_I(float3 col)
+{
+    static const float3x3 matRec709toLMS = float3x3(
+        0.295809f, 0.623101f, 0.081089f,
+        0.156249f, 0.727326f, 0.116425f,
+        0.035136f, 0.156575f, 0.808290f
+    );
+
+    float3 lms = mul(matRec709toLMS, max(0.0f, col));
+    // I = 0.5 * (L + M), applied in linear LMS before PQ encoding.
+    return linearToPQ_Scalar(0.5f * (lms.x + lms.y));
 }
 
 // STRICT ICTCP -> REC.709 TRANSFORMATION
@@ -205,6 +236,12 @@ float3 ICtCpToRGB(float3 col)
  // SCENE-LINEAR UNIVERSAL DE-TONEMAPPER (Diffuse-Protected ITM)
  // =========================================================================================
 
+// Diffuse-protected inverse tone mapping.
+// The expansion is gated by `saturationWeight`, so it primarily targets
+// saturated highlights (neon, skylight, specular of colored sources).
+// Nearly-neutral highlights (sat ~ 0, e.g., sun disc or mirror specular)
+// receive little to no expansion; this is intentional to preserve
+// diffuse whites and avoid clipping the entire image to HDR.
 float3 ITM_SceneLinear(float3 sdrLinear, float hdrPeakNits)
 {
     float3 color = max(sdrLinear, 0.0f);
@@ -216,7 +253,7 @@ float3 ITM_SceneLinear(float3 sdrLinear, float hdrPeakNits)
     float saturationWeight = smoothstep(0.45f, 0.85f, saturation);
 
     float warmthRatio = saturate((color.r - color.b) / max(color.r, 1e-4f));
-    
+
     float isOrganic = smoothstep(0.15f, 0.45f, warmthRatio);
 
     float maxAllowedGain = lerp(FX_ITM_MAX_GAIN, 1.25f, isOrganic);
@@ -250,10 +287,12 @@ float GetIGN(float2 uv, float2 res)
     return frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
 }
 
-// Bayer 2x2 dither with a random per-pixel phase (FRC Mode 0). Output range [-0.5, 0.5)
+// Bayer 2x2 dither with a random per-pixel phase (FRC Mode 0). Output range [-0.5, 0.5).
 // `seed` is any value in [0,1) that varies per pixel and/or per frame (the animated grain texture is used).
 // NOTE: the pixel shaders of this pipeline have no real frame counter (Offset.x is the texel size
 //       in the final pass), so true time-based FRC is impossible; a random phase is used instead.
+// NOTE: the phase is intentionally binary (0 or 0.5) — this matches the 2x2 Bayer kernel's
+//       period and avoids visible banding between frames.
 float GetFRC_Bayer(float2 uv, float2 res, float seed)
 {
     float2 p = floor(uv * res);
@@ -263,7 +302,7 @@ float GetFRC_Bayer(float2 uv, float2 res, float seed)
     return frac(bayer + phase * 0.5f) - 0.5f;
 }
 
-// Interleaved Gradient Noise dither with a random per-pixel phase (FRC Mode 1). Output range [-0.5, 0.5)
+// Interleaved Gradient Noise dither with a random per-pixel phase (FRC Mode 1). Output range [-0.5, 0.5).
 float GetFRC_IGN(float2 uv, float2 res, float seed)
 {
     float2 p = floor(uv * res);
@@ -272,17 +311,22 @@ float GetFRC_IGN(float2 uv, float2 res, float seed)
     return frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f)) + phase)) - 0.5f;
 }
 
-// Cinematic Vignette
+// Cinematic Vignette.
+// The inner max() guards against pow(0, 0), which is implementation-defined
+// when FX_VIGNETTE_STRENGTH is 0 (would otherwise blacken the corners on some drivers).
 float3 ApplyVignette(float3 color, float2 uv)
 {
     float2 centerOffset = uv - 0.5f;
     float distSq = dot(centerOffset, centerOffset);
-    float vignette = pow(abs(saturate(1.0f - distSq * 1.5f)), FX_VIGNETTE_STRENGTH * 2.0f);
+    float vignette = pow(max(saturate(1.0f - distSq * 1.5f), 1e-5f), FX_VIGNETTE_STRENGTH * 2.0f);
 
     return color * vignette;
 }
 
-// Procedural organic lens smudge and dust model (Branchless 4-point value hash noise)
+// Procedural organic lens smudge and dust model (Branchless 4-point value hash noise).
+// NOTE: the sin-based hash can produce visible patterns on some older GPUs (notably
+//       mobile and old AMD parts) when the argument grows large. If you see artifacts,
+//       replace the hash with an integer-based one.
 float ProceduralDirt(float2 uv)
 {
     float2 p = uv * 4.0f;
@@ -359,6 +403,17 @@ float3 Tonemap_KhronosPBRNeutral(float3 color)
 }
 
 // ACES 2.0 Fit
+//
+// Applied to linear luminance in "1.0 = 100 nits" units (i.e., the same
+// scale that PQtoLinear_Scalar / linearToPQ_Scalar use throughout this file).
+// With the reference constants the curve maps:
+//   18 nits   (18% gray)  -> ~0.115 linear (~0.38 sRGB) -> dark midtone
+//   100 nits  (SDR white) -> ~0.474 linear (~0.71 sRGB) -> leaves headroom
+//   1000+ nits (HDR peak) -> ~0.96+ linear  (~0.98 sRGB) -> near white
+//
+// This is the intended HDR->SDR behavior for HDR masters with diffuse white at
+// ~100 nits: midtones are compressed to leave highlight headroom. If you want
+// diffuse white to hit 100% SDR instead, this curve is the wrong tool.
 float ACES2_ToneScale_Fwd(float Y)
 {
     float m_2 = 1.0470f;
@@ -387,6 +442,13 @@ float3 Tonemap_ACES2_Fit(float3 color)
 }
 
 // AgX Tonemapper
+//
+// The reference AgX applies its display EOTF at the end (the sigmoid's contrast
+// is designed for display-referred values). To keep this library's contract that
+// every tonemapper returns linear values, we apply the inverse of the pipeline's
+// display EOTF before returning, so that a later LinearTosRGB() call reconstructs
+// the intended display-referred image. This must match FX_OUTPUT_EOTF, otherwise
+// there will be a slight gamma mismatch in the near-black region.
 float3 Tonemap_AgX(float3 val)
 {
     static const float3x3 Rec709ToRec2020 = float3x3(
@@ -407,7 +469,10 @@ float3 Tonemap_AgX(float3 val)
          0.111898f, 0.076799f, 0.811302f
     );
 
-    // Outset (inverse of the inset with the AgX look rotation), rows sum to 1.0
+    // Outset (inverse of the inset with the AgX look rotation), rows sum to 1.0.
+    // NOTE: this is NOT the exact algebraic inverse of AgX_Inset — it is the
+    // look-adjusted matrix from the AgX reference and must not be replaced with
+    // an exact inverse, or the appearance will change.
     static const float3x3 AgX_Outset = float3x3(
          1.127101f, -0.110607f, -0.016494f,
         -0.141330f, 1.157824f, -0.016494f,
@@ -430,7 +495,14 @@ float3 Tonemap_AgX(float3 val)
     agx = 15.5f * x4 * x2 - 40.14f * x4 * agx + 31.96f * x4 - 6.868f * x2 * agx + 0.4298f * x2 + 0.1191f * agx - 0.00232f;
 
     agx = mul(AgX_Outset, agx);
-    agx = pow(max(agx, 0.0f), 2.2f); // 2.2 reference EOTF
+
+    // Match the pipeline's display EOTF inverse (see comment above).
+#if FX_OUTPUT_EOTF == 0
+    agx = pow(max(agx, 0.0f), 2.2f);
+#else
+    agx = sRGBToLinear(agx);
+#endif
+
     agx = mul(Rec2020ToRec709, agx);
 
     return saturate(agx);
@@ -451,8 +523,12 @@ float3 GT7_CurveEval(float3 x, float peak, float mid, float linearSec, float toe
 }
 
 // GT7 Tonemapping (Gran Turismo 7 / Polyphony Digital)
+// Input is clamped to >= 0 to prevent exp() overflow in GT7_CurveEval's toe
+// (kC is negative, so negative x produces exp(positive) and can diverge).
 float3 Tonemap_GT7(float3 rgb)
 {
+    rgb = max(rgb, 0.0f);
+
     float peakFb = 2.5f;
     float sdrCorrection = 0.4f;
 
@@ -469,12 +545,14 @@ float3 Tonemap_GT7(float3 rgb)
     float fbTargetUcs = linearToPQ_Scalar(peakFb);
     float3 ucs = RGBToICtCp(rgb);
     float3 skewedRgb = GT7_CurveEval(rgb, peakFb, mid, linearSec, toe, kA, kB, kC);
-    float3 skewedUcs = RGBToICtCp(skewedRgb);
+
+    // Only the I channel of skewedRgb is needed; compute it directly instead of a full RGBToICtCp.
+    float skewedI = RGBToICtCp_I(skewedRgb);
 
     float chromaT = saturate((ucs.x / max(fbTargetUcs, 1e-5f) - 0.98f) / 0.18f);
     float chromaScale = 1.0f - (chromaT * chromaT * (3.0f - 2.0f * chromaT));
 
-    float3 scaledUcs = float3(skewedUcs.x, ucs.y * chromaScale, ucs.z * chromaScale);
+    float3 scaledUcs = float3(skewedI, ucs.y * chromaScale, ucs.z * chromaScale);
     float3 scaledRgb = max(ICtCpToRGB(scaledUcs), 0.0f);
     float3 blended = lerp(skewedRgb, scaledRgb, 0.6f);
 
@@ -485,7 +563,10 @@ float3 Tonemap_GT7(float3 rgb)
 float3 Tonemap_CineTone(float3 col)
 {
     float3 ictcp = RGBToICtCp(col);
-    float saturationAmount = pow(abs(smoothstep(1.0f, 0.3f, ictcp.x)), 1.3f);
+    // HLSL smoothstep() requires edge0 < edge1; use 1 - smoothstep(lo, hi, x)
+    // instead of smoothstep(hi, lo, x) to obtain the same reversed ramp without
+    // relying on undefined behavior.
+    float saturationAmount = pow(abs(1.0f - smoothstep(0.3f, 1.0f, ictcp.x)), 1.3f);
     col = ICtCpToRGB(ictcp * float3(1.0f, saturationAmount, saturationAmount));
 
     float linearSegmentEnd = 0.25f;
